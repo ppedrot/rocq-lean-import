@@ -511,18 +511,6 @@ module Cache = struct
       | Let _ | Lam _ | Pi _ | Proj _ -> false) e
 end
 
-type uconv = {
-  map : extended_level N.Map.t;  (** Map from lean names to Coq universes *)
-  levels : Level.t Universe.Map.t;
-      (** Map from algebraic universes to levels (only levels representing an
-          algebraic) *)
-  direct : Level.Set.t;
-      (** Lean levels occurring directly in an instance (not only under a
-          successor or max): only they become parameters *)
-  graph : UGraph.t;
-  cache : Cache.t;
-}
-
 let lean_id = Id.of_string "Lean"
 
 let { Goptions.get = lean_fancy_univs } =
@@ -575,6 +563,44 @@ let is_sets u =
   | [ (u, n) ] -> if Level.is_set u then Some n else None
   | _ -> None
 
+let univ_of_name u =
+  if lean_fancy_univs () then
+    let u = DirPath.make [ N.to_id u; lean_id ] in
+    Level.(make (UGlobal.make u "" 0))
+  else UnivGen.fresh_level ()
+
+module UnivState :
+sig
+  type t
+  val start : UGraph.t -> N.t list -> int -> t
+  val graph : t -> UGraph.t
+  val to_universe : t -> U.t -> Sorts.t
+  val to_univ_level : t -> Universe.t -> t * Level.t
+  val univ_entry_gen : ?drop_global_lower_bounds:bool -> t -> N.t list -> UContext.t * Universe.t list
+end =
+struct
+
+type t = {
+  map : extended_level N.Map.t;  (** Map from lean names to Coq universes *)
+  levels : Level.t Universe.Map.t;
+      (** Map from algebraic universes to levels (only levels representing an
+          algebraic) *)
+  direct : Level.Set.t;
+      (** Lean levels occurring directly in an instance (not only under a
+          successor or max): only they become parameters *)
+  graph : UGraph.t;
+}
+
+let make graph =
+  {
+    graph = graph;
+    map = N.Map.empty;
+    levels = Universe.Map.empty;
+    direct = Level.Set.empty;
+  }
+
+let graph { graph } = graph
+
 (** Find or add a global level for Set+n *)
 let rec level_of_sets uconv n =
   if n = 0 then (uconv, Level.set)
@@ -592,7 +618,7 @@ let rec level_of_sets uconv n =
       let graph = add_universe l ~lbound:p uconv.graph in
       ({ uconv with graph }, l)
 
-let to_univ_level u uconv =
+let to_univ_level uconv u =
   match Universe.level u with
   | Some l -> ({ uconv with direct = Level.Set.add l uconv.direct }, l)
   | None ->
@@ -622,6 +648,76 @@ let to_univ_level u uconv =
           { uconv with levels = Universe.Map.add u l uconv.levels; graph }
         in
         (uconv, l)))
+
+let start graph univs i =
+  let uconv = make graph in
+  let uconv, set1 = level_of_sets uconv 1 in
+  let rec aux uconv i = function
+    | [] ->
+      assert (i = 0);
+      uconv
+    | u :: univs ->
+      let map, graph =
+        if i mod 2 = 0 then
+          let v = univ_of_name u in
+          ( N.Map.add u (Level v) uconv.map,
+            add_universe v ~lbound:set1 uconv.graph )
+        else (N.Map.add u LSProp uconv.map, uconv.graph)
+      in
+      aux { uconv with map; graph } (i / 2) univs
+  in
+  aux uconv i univs
+
+let to_universe { map } u = to_universe map u
+
+(* The parameters are the Lean levels occurring directly in an instance, then
+   the levels standing for algebraics; [algs] gives each over the Lean levels.
+   With [drop_global_lower_bounds], an algebraic's level keeps no constraint
+   with global levels. *)
+let univ_entry_gen ?(drop_global_lower_bounds = false) { map; levels; direct; graph } ounivs =
+  let ounivs =
+    CList.map_filter
+      (fun u -> match N.Map.get u map with LSProp -> None | Level v -> Some (u, v))
+      ounivs
+  in
+  let subst = Instance.of_array ([||], Array.of_list (List.map snd ounivs)) in
+  let subst = snd (make_instance_subst subst) in
+  let direct_univs = List.filter (fun (_, l) -> Level.Set.mem l direct) ounivs in
+  let decls =
+    List.map (fun (u, l) -> (N.to_name u, Universe.make l, l)) direct_univs
+    @ List.map
+        (fun (alg, l) -> (Name (Id.of_string_soft (Level.to_string l)), alg, l))
+        (Universe.Map.bindings levels)
+  in
+  let univs = List.map (fun (_, _, l) -> l) decls in
+  let uset = List.fold_right Level.Set.add univs Level.Set.empty in
+  let dset = List.fold_right (fun (_, l) -> Level.Set.add l) direct_univs Level.Set.empty in
+  let kept = Level.Set.add Level.set uset in
+  let kept = Int.Map.fold (fun _ -> Level.Set.add) !sets kept in
+  let csts = UGraph.constraints_for ~kept graph in
+  let csts =
+    UnivConstraints.filter
+      (fun (a, _, b) ->
+        if drop_global_lower_bounds then
+          (Level.Set.mem a uset && Level.Set.mem b uset)
+          || Level.Set.mem a dset || Level.Set.mem b dset
+        else Level.Set.mem a uset || Level.Set.mem b uset)
+      csts
+  in
+  let unames = { quals = [||]; univs = Array.of_list (List.map (fun (n, _, _) -> n) decls) } in
+  let univs = Instance.of_array ([||], Array.of_list univs) in
+  let uctx = UContext.make unames (univs, PConstraints.of_univs csts) in
+  let algs =
+    List.map (fun (_, alg, _) -> simplify_universe (subst_univs_level_universe subst alg)) decls
+  in
+  (uctx, algs)
+
+end
+
+type uconv = {
+  ustate : UnivState.t;
+  cache : Cache.t;
+}
 
 (** Definitional height, used for unfolding heuristics.
 
@@ -773,7 +869,7 @@ let with_env_evm rels uconv f x =
      we pass just the rel_context_val and merge it with the global env and the uconv here *)
   let env = Global.env () in
   let env = Environ.set_rel_context_val rels env in
-  let env = Environ.set_universes uconv.graph env in
+  let env = Environ.set_universes (UnivState.graph uconv.ustate) env in
   let evd = Evd.from_env env in
   f env evd x
 
@@ -798,83 +894,8 @@ let int_of_univs =
   in
   fun l -> aux 0 [] (List.rev l)
 
-let univ_of_name u =
-  if lean_fancy_univs () then
-    let u = DirPath.make [ N.to_id u; lean_id ] in
-    Level.(make (UGlobal.make u "" 0))
-  else UnivGen.fresh_level ()
-
-let start_uconv univs i =
-  let uconv =
-    {
-      graph = Global.universes ();
-      map = N.Map.empty;
-      levels = Universe.Map.empty;
-      direct = Level.Set.empty;
-      cache = Cache.create ();
-    }
-  in
-  let uconv, set1 = level_of_sets uconv 1 in
-  let rec aux uconv i = function
-    | [] ->
-      assert (i = 0);
-      uconv
-    | u :: univs ->
-      let map, graph =
-        if i mod 2 = 0 then
-          let v = univ_of_name u in
-          ( N.Map.add u (Level v) uconv.map,
-            add_universe v ~lbound:set1 uconv.graph )
-        else (N.Map.add u LSProp uconv.map, uconv.graph)
-      in
-      aux { uconv with map; graph } (i / 2) univs
-  in
-  aux uconv i univs
-
-(* The parameters are the Lean levels occurring directly in an instance, then
-   the levels standing for algebraics; [algs] gives each over the Lean levels.
-   With [drop_global_lower_bounds], an algebraic's level keeps no constraint
-   with global levels. *)
-let univ_entry_gen ?(drop_global_lower_bounds = false) { map; levels; direct; graph } ounivs =
-  let ounivs =
-    CList.map_filter
-      (fun u -> match N.Map.get u map with LSProp -> None | Level v -> Some (u, v))
-      ounivs
-  in
-  let subst = Instance.of_array ([||], Array.of_list (List.map snd ounivs)) in
-  let subst = snd (make_instance_subst subst) in
-  let direct_univs = List.filter (fun (_, l) -> Level.Set.mem l direct) ounivs in
-  let decls =
-    List.map (fun (u, l) -> (N.to_name u, Universe.make l, l)) direct_univs
-    @ List.map
-        (fun (alg, l) -> (Name (Id.of_string_soft (Level.to_string l)), alg, l))
-        (Universe.Map.bindings levels)
-  in
-  let univs = List.map (fun (_, _, l) -> l) decls in
-  let uset = List.fold_right Level.Set.add univs Level.Set.empty in
-  let dset = List.fold_right (fun (_, l) -> Level.Set.add l) direct_univs Level.Set.empty in
-  let kept = Level.Set.add Level.set uset in
-  let kept = Int.Map.fold (fun _ -> Level.Set.add) !sets kept in
-  let csts = UGraph.constraints_for ~kept graph in
-  let csts =
-    UnivConstraints.filter
-      (fun (a, _, b) ->
-        if drop_global_lower_bounds then
-          (Level.Set.mem a uset && Level.Set.mem b uset)
-          || Level.Set.mem a dset || Level.Set.mem b dset
-        else Level.Set.mem a uset || Level.Set.mem b uset)
-      csts
-  in
-  let unames = { quals = [||]; univs = Array.of_list (List.map (fun (n, _, _) -> n) decls) } in
-  let univs = Instance.of_array ([||], Array.of_list univs) in
-  let uctx = UContext.make unames (univs, PConstraints.of_univs csts) in
-  let algs =
-    List.map (fun (_, alg, _) -> simplify_universe (subst_univs_level_universe subst alg)) decls
-  in
-  (uctx, algs)
-
 let univ_entry a b =
-  let uctx, algs = univ_entry_gen a b in
+  let uctx, algs = UnivState.univ_entry_gen a.ustate b in
   ((UState.Polymorphic_entry uctx, UnivNames.empty_binders), algs)
 
 (* TODO restrict univs (eg [has_add : Sort (u+1) -> Sort(u+1)] can
@@ -1179,11 +1200,11 @@ let rec is_projection_wrapper record field = function
   | _ -> false
 
 let to_univ_level' u uconv =
-  match to_universe uconv.map u with
+  match UnivState.to_universe uconv.ustate u with
   | SProp -> (uconv, LSProp)
   | Type u | GSort (_, u) | VSort (_, u) ->
-    let uconv, u = to_univ_level u uconv in
-    (uconv, Level u)
+    let ustate, u = UnivState.to_univ_level uconv.ustate u in
+    ({ uconv with ustate = ustate }, Level u)
   | Set -> (uconv, Level Level.set)
   | Prop -> assert false
 
@@ -1950,7 +1971,7 @@ and to_constr_node =
       match (f, match f with Const (n, _) -> find_rec_info n | _ -> None) with
       | Const (n, univs), _ when N.Map.mem n !projection_aliases ->
         fun uconv ->
-          let i = fst (int_of_univs (List.map (to_universe uconv.map) univs)) in
+          let i = fst (int_of_univs (List.map (UnivState.to_universe uconv.ustate) univs)) in
           let uconv, args = to_args uconv in
           (* [R.f params x extra] is [x.f extra] *)
           (match find_projection_alias n i with
@@ -2099,7 +2120,7 @@ and to_constr_node =
 and instantiate n univs uconv =
   assert (List.length univs < Sys.int_size);
   (* TODO what happens when is_large_elim and the motive is instantiated with Prop? *)
-  let univs = List.map (to_universe uconv.map) univs in
+  let univs = List.map (UnivState.to_universe uconv.ustate) univs in
   let i, univs = int_of_univs univs in
   let inst = ensure_exists n i in
   let subst l =
@@ -2116,7 +2137,11 @@ and instantiate n univs uconv =
       inst.algs
   in
   let uconv, univs =
-    CList.fold_left_map (fun uconv u -> to_univ_level u uconv) uconv univs
+    let fold uconv u =
+      let ustate, u = UnivState.to_univ_level uconv.ustate u in
+      { uconv with ustate }, u
+    in
+    CList.fold_left_map fold uconv univs
   in
   let u = Instance.of_array ([||], Array.of_list univs) in
   (uconv, Constr.mkRef (inst.ref, u))
@@ -2154,7 +2179,8 @@ and declare_def { name = n; ty; body; univs; hint; kernel_opaque } i =
       Feedback.msg_info Pp.(Id.print def_name ++ str " is predeclared");
       (GlobRef.ConstRef c, [])
     | None ->
-      let uconv = start_uconv univs i in
+      let ustate = UnivState.start (Global.universes ()) univs i in
+      let uconv = { ustate; cache = Cache.create () } in
       let uconv, ty = to_constr empty_env ty uconv in
       let uconv, body = to_constr empty_env body uconv in
       let univs, algs = univ_entry uconv univs in
@@ -2221,10 +2247,11 @@ and declare_def { name = n; ty; body; univs; hint; kernel_opaque } i =
   inst
 
 and declare_ax { name = n; ty; univs } i =
-  let uconv = start_uconv univs i in
+  let ustate = UnivState.start (Global.universes ()) univs i in
+  let uconv = { ustate; cache = Cache.create () } in
   let uconv, ty = to_constr empty_env ty uconv in
   if Survey.admitted n then begin
-    let env = Environ.set_universes uconv.graph (Global.env ()) in
+    let env = Environ.set_universes (UnivState.graph uconv.ustate) (Global.env ()) in
     if not (Sorts.is_sprop (Typeops.infer_type env ty).utj_type) then
       CErrors.user_err Pp.(str "Only theorem statements in SProp may be survey-admitted")
   end;
@@ -2335,7 +2362,8 @@ and declare_ind inds i =
         (List.tl inds);
       let names = List.map (fun ind -> ind.name) inds in
       let nparams = List.length params in
-      let uconv = start_uconv univs i in
+      let ustate = UnivState.start (Global.universes ()) univs i in
+      let uconv = { ustate; cache = Cache.create () } in
       let (env_params, uconv), params = to_params uconv params in
       let uconv, arities =
         CList.fold_left_map
@@ -2344,7 +2372,7 @@ and declare_ind inds i =
             let indices, sort =
               let env_params =
                 Environ.set_rel_context_val env_params
-                  (Environ.set_universes uconv.graph (Global.env ()))
+                  (Environ.set_universes (UnivState.graph uconv.ustate) (Global.env ()))
               in
               Reduction.dest_arity env_params ty
             in
@@ -2380,9 +2408,9 @@ and declare_ind inds i =
             (uconv, (ind, name_for ind.name i, ty, ctys)))
           uconv inds arities
       in
-      let graph = uconv.graph in
+      let graph = UnivState.graph uconv.ustate in
       let drop_global_lower_bounds = N.equal n list_name || N.equal n array_name in
-      let univs, algs = univ_entry_gen ~drop_global_lower_bounds uconv univs in
+      let univs, algs = UnivState.univ_entry_gen ~drop_global_lower_bounds uconv.ustate univs in
       let record, fields, field_names, packets =
         match (packets, arities) with
         | [ (ind, ind_name, ty, ([ cty ] as ctys)) ], [ (_, [], sort) ] ->
@@ -2707,7 +2735,7 @@ let squashy inds aritiesP aritiesT k { name = n; params; ctors; _ } =
       let uconvT, ctorT = to_constr envT ctor uconvT in
       let envT =
         Environ.set_rel_context_val envT
-          (Environ.set_universes uconvT.graph (Global.env ()))
+          (Environ.set_universes (UnivState.graph uconvT.ustate) (Global.env ()))
       in
       let args, out = Reduction.whd_decompose_prod envT ctorT in
       let forced =
@@ -2754,7 +2782,8 @@ let squashify inds =
   let first = List.hd inds in
   (* the arities and their sorts, translated at instance [i] *)
   let arities i =
-    let uconv = start_uconv first.univs i in
+    let ustate = UnivState.start (Global.universes ()) first.univs i in
+    let uconv = { ustate; cache = Cache.create () } in
     let (env_params, uconv), params = to_params uconv first.params in
     let uconv, arities =
       CList.fold_left_map
@@ -2762,7 +2791,7 @@ let squashify inds =
           let uconv, ty = to_constr env_params ind.ty uconv in
           let env =
             Environ.set_rel_context_val env_params
-              (Environ.set_universes uconv.graph (Global.env ()))
+              (Environ.set_universes (UnivState.graph uconv.ustate) (Global.env ()))
           in
           (uconv, (ty, snd (Reduction.dest_arity env ty))))
         uconv inds
@@ -3342,7 +3371,8 @@ let survey_recheck name i file =
     match entry with
     | Def def ->
       (* a new constant for the original body: never the admitted one *)
-      let uconv = start_uconv def.univs i in
+      let ustate = UnivState.start (Global.universes ()) def.univs i in
+      let uconv = { ustate; cache = Cache.create () } in
       let uconv, ty = to_constr empty_env def.ty uconv in
       let uconv, body = to_constr empty_env def.body uconv in
       let univs, _ = univ_entry uconv def.univs in
